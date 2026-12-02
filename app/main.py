@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import tempfile
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI
@@ -307,6 +308,62 @@ def _upload_task(path: str, file_name: str, progress):
             os.remove(path)
         except OSError:
             pass
+
+
+_pending_uploads: dict = {}  # uploads being received in pieces
+
+
+@app.post("/upload/start")
+def upload_start(body: dict = Body(default_factory=dict)):
+    file_name = os.path.basename(str(body.get("file_name") or ""))
+    ext = os.path.splitext(file_name)[1].lower()
+    if ext not in (".xlsx", ".csv"):
+        return JSONResponse(status_code=400, content={"error": "Please choose an .xlsx or .csv file."})
+    if jobs.is_running():
+        return JSONResponse(status_code=409, content={"error": "An update is already running. Please wait for it to finish."})
+    fd, path = tempfile.mkstemp(suffix=ext)
+    os.close(fd)
+    upload_id = uuid.uuid4().hex
+    _pending_uploads[upload_id] = {"path": path, "name": file_name, "next": 0, "size": 0}
+    return {"upload_id": upload_id}
+
+
+@app.post("/upload/chunk")
+def upload_chunk(body: dict = Body(default_factory=dict)):
+    pending = _pending_uploads.get(str(body.get("upload_id") or ""))
+    if not pending:
+        return JSONResponse(status_code=404, content={"error": "The upload was not found. Please start again."})
+    if int(body.get("index", -1)) != pending["next"]:
+        return JSONResponse(status_code=409, content={"error": "The upload arrived out of order. Please start again."})
+    try:
+        data = base64.b64decode(body.get("data_base64") or "")
+    except (binascii.Error, ValueError):
+        return JSONResponse(status_code=400, content={"error": "A part of the file could not be read. Please start again."})
+    pending["size"] += len(data)
+    if pending["size"] > MAX_UPLOAD_BYTES:
+        _pending_uploads.pop(str(body.get("upload_id")), None)
+        os.remove(pending["path"])
+        return JSONResponse(status_code=413, content={"error": "The file is larger than 25 MB."})
+    with open(pending["path"], "ab") as f:
+        f.write(data)
+    pending["next"] += 1
+    return {"received": pending["size"]}
+
+
+@app.post("/upload/finish")
+def upload_finish(body: dict = Body(default_factory=dict)):
+    pending = _pending_uploads.pop(str(body.get("upload_id") or ""), None)
+    if not pending:
+        return JSONResponse(status_code=404, content={"error": "The upload was not found. Please start again."})
+    if pending["size"] == 0:
+        os.remove(pending["path"])
+        return JSONResponse(status_code=400, content={"error": "The file is empty."})
+    if jobs.is_running():
+        os.remove(pending["path"])
+        return JSONResponse(status_code=409, content={"error": "An update is already running. Please wait for it to finish."})
+    from . import training  # noqa: F401  (loaded when the job runs)
+    jobs.start("upload", pending["name"], _upload_task, pending["path"], pending["name"])
+    return JSONResponse(status_code=202, content={"status": "running"})
 
 
 @app.get("/upload/status")
