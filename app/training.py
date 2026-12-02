@@ -1,12 +1,17 @@
-"""Adds sales data to MySQL and retrains the model. Used by the upload and the delete feature."""
+"""Adds sales data to MySQL and retrains the model, using little memory.
+
+Memory plan (for small hosts such as Render's 512 MB free plan):
+- The file is read in chunks, never all at once.
+- Sales are added up per product per week inside MySQL, so the individual lines are not loaded into Python.
+- Training rows are built with numpy arrays instead of one Python object per row.
+- Database writes are sent in small batches.
+"""
 import hashlib
 import json
 import math
 import re
 import sys
-import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -15,40 +20,61 @@ from sqlalchemy import text
 from . import db, store
 from .config import ORIGINAL_XLSX, ROOT
 
-# Reuse the feature definitions and cleaning rules from scripts/retrain.py
 sys.path.insert(0, str(ROOT / "scripts"))
-from retrain import (  # noqa: E402
-    FEATURES, build_names, build_weekly_table, is_product, make_training_rows, new_model,
-)
+from retrain import FEATURES, MIN_HISTORY_WEEKS, build_weekly_table, is_product, new_model  # noqa: E402
 
-MIN_HISTORY_WEEKS = 8
 COLUMNS = ["InvoiceNo", "StockCode", "Description", "Quantity", "InvoiceDate", "UnitPrice", "CustomerID", "Country"]
-BATCH = 5000
+CHUNK_ROWS = 20000
+BATCH = 2000
+LOADED_MARKER = "original_loaded"
 
 
 def finite(values: dict) -> dict:
-    """Replace NaN or infinite numbers with None, because JSON cannot store them."""
     return {k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in values.items()}
 
 
-def read_file(path) -> pd.DataFrame:
-    dtypes = {"InvoiceNo": str, "StockCode": str}
-    if str(path).lower().endswith(".csv"):
-        try:
-            df = pd.read_csv(path, dtype=dtypes)
-        except UnicodeDecodeError:
-            df = pd.read_csv(path, dtype=dtypes, encoding="latin-1")
-    else:
-        df = pd.read_excel(path, dtype=dtypes)
+# ---------- reading the file in chunks ----------
+
+def _check_columns(df: pd.DataFrame) -> pd.DataFrame:
     missing = [c for c in COLUMNS if c not in df.columns]
     if missing:
         raise ValueError("The file is missing these columns: " + ", ".join(missing))
     return df[COLUMNS]
 
 
+def read_chunks(path):
+    """Yields DataFrames of CHUNK_ROWS rows each, with the Online Retail columns."""
+    if str(path).lower().endswith(".csv"):
+        for chunk in pd.read_csv(path, dtype={"InvoiceNo": str, "StockCode": str},
+                                 chunksize=CHUNK_ROWS, encoding_errors="replace"):
+            yield _check_columns(chunk)
+        return
+
+    from openpyxl import load_workbook  # streams the sheet row by row
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        rows = workbook.active.iter_rows(values_only=True)
+        header = [str(h).strip() if h is not None else "" for h in next(rows)]
+        missing = [c for c in COLUMNS if c not in header]
+        if missing:
+            raise ValueError("The file is missing these columns: " + ", ".join(missing))
+        positions = [header.index(c) for c in COLUMNS]
+        buffer = []
+        for row in rows:
+            buffer.append([row[i] for i in positions])
+            if len(buffer) >= CHUNK_ROWS:
+                yield pd.DataFrame(buffer, columns=COLUMNS)
+                buffer = []
+        if buffer:
+            yield pd.DataFrame(buffer, columns=COLUMNS)
+    finally:
+        workbook.close()
+
+
 def clean(df: pd.DataFrame) -> pd.DataFrame:
     """Same rules as scripts/retrain.py: valid rows, product codes only, weeks starting on Monday."""
     df = df.copy()
+    df["InvoiceNo"] = df["InvoiceNo"].astype(str)
     df["InvoiceDate"] = pd.to_datetime(df["InvoiceDate"], errors="coerce")
     df["Quantity"] = pd.to_numeric(df["Quantity"], errors="coerce")
     df["UnitPrice"] = pd.to_numeric(df["UnitPrice"], errors="coerce")
@@ -61,50 +87,89 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def row_ids(df: pd.DataFrame) -> list:
-    """Fingerprint of every column: identical lines get the same id, so duplicates are skipped."""
     text_rows = df[COLUMNS].astype(str).agg("|".join, axis=1)
     return [hashlib.sha1(t.encode("utf-8")).hexdigest() for t in text_rows]
 
+
+# ---------- transactions table ----------
 
 def _count_transactions() -> int:
     return db.run("SELECT COUNT(*) AS n FROM transactions")[0]["n"]
 
 
 def _store_transactions(df: pd.DataFrame) -> int:
-    """Insert the rows that are new. Returns how many were added."""
+    """Insert rows that are new (identical rows are skipped). Returns how many were added."""
+    if df.empty:
+        return 0
     before = _count_transactions()
-    rows = [
-        {"id": i, "code": s, "descr": d, "qty": float(q), "price": float(p), "week": w.to_pydatetime()}
-        for i, s, d, q, p, w in zip(row_ids(df), df["StockCode"], df["Description"],
-                                    df["Quantity"], df["UnitPrice"], df["Week"])
-    ]
-    sql = text("INSERT IGNORE INTO transactions (id, stock_code, description, quantity, unit_price, week) "
-               "VALUES (:id, :code, :descr, :qty, :price, :week)")
+    ids = row_ids(df)
     engine = db.get_engine()
-    for start in range(0, len(rows), BATCH):
+    sql = ("INSERT IGNORE INTO transactions (id, stock_code, description, quantity, unit_price, week) "
+           "VALUES (%s, %s, %s, %s, %s, %s)")
+    for start in range(0, len(df), BATCH):
+        part = df.iloc[start:start + BATCH]
+        records = [
+            (i, s, d, float(q), float(p), w.to_pydatetime())
+            for i, s, d, q, p, w in zip(ids[start:start + BATCH], part["StockCode"], part["Description"],
+                                        part["Quantity"], part["UnitPrice"], part["Week"])
+        ]
         with engine.begin() as conn:
-            conn.execute(sql, rows[start:start + BATCH])
+            conn.exec_driver_sql(sql, records)
     return _count_transactions() - before
 
 
+def _marker_set() -> bool:
+    rows = db.run("SELECT v FROM app_state WHERE k = :k", k=LOADED_MARKER)
+    return bool(rows)
+
+
+def _set_marker() -> None:
+    db.execute("REPLACE INTO app_state (k, v) VALUES (:k, '1')", k=LOADED_MARKER)
+
+
 def _ensure_original(progress) -> None:
-    """The first time, load the original Online Retail file so the history starts complete."""
-    if _count_transactions() == 0 and ORIGINAL_XLSX.exists():
-        progress("First update: loading the original Online Retail data...")
-        added = _store_transactions(clean(read_file(ORIGINAL_XLSX)))
-        progress(f"Original data loaded: {added:,} rows.")
+    """Load the original Online Retail file once. Safe to repeat: rows already stored are skipped."""
+    if _marker_set() or not ORIGINAL_XLSX.exists():
+        return
+    progress("First update: loading the original Online Retail data (this takes a while)...")
+    added = 0
+    for number, chunk in enumerate(read_chunks(ORIGINAL_XLSX), 1):
+        added += _store_transactions(clean(chunk))
+        progress(f"Loading the original data... part {number}")
+    progress(f"Original data loaded: {added:,} new rows.")
+    _set_marker()
+
+
+# ---------- weekly sales, names and products ----------
+
+def _weekly_input_from_db(engine) -> pd.DataFrame:
+    """Adds up each product's sales per week inside MySQL. One row per product per week."""
+    raw = pd.read_sql(text(
+        "SELECT stock_code AS StockCode, week AS Week, SUM(quantity) AS Quantity, AVG(unit_price) AS UnitPrice "
+        "FROM transactions WHERE quantity > 0 AND unit_price > 0 GROUP BY stock_code, week"), engine)
+    raw["Week"] = pd.to_datetime(raw["Week"])
+    return raw
+
+
+def _names_from_db(engine) -> dict:
+    """Most common product name per code. Only all-capital descriptions count as names."""
+    rows = pd.read_sql(text(
+        "SELECT stock_code AS StockCode, description AS Description, COUNT(*) AS n "
+        "FROM transactions GROUP BY stock_code, description"), engine)
+    rows["Description"] = rows["Description"].fillna("").str.strip()
+    rows = rows[(rows["Description"] != "") & (rows["Description"] == rows["Description"].str.upper())]
+    best = rows.sort_values(["StockCode", "n"], ascending=[True, False]).drop_duplicates("StockCode")
+    return dict(zip(best["StockCode"], best["Description"]))
 
 
 def _write_products(codes: list, names: dict) -> list:
-    """Rewrite the product list and its search words. Returns the codes that are new."""
     existing = {r["code"] for r in db.run("SELECT code FROM products")}
     product_rows, word_rows = [], []
     for code in codes:
         name = names.get(code, "")
         lower = name.lower()
-        product_rows.append({"code": code, "name": name, "lc": code.lower(), "ln": lower})
-        for word in sorted({w for w in re.split(r"[^a-z0-9]+", lower) if w}):
-            word_rows.append({"code": code, "word": word})
+        product_rows.append((code, name, code.lower(), lower))
+        word_rows.extend((code, w) for w in sorted({w for w in re.split(r"[^a-z0-9]+", lower) if w}))
 
     engine = db.get_engine()
     with engine.begin() as conn:
@@ -112,13 +177,14 @@ def _write_products(codes: list, names: dict) -> list:
         conn.exec_driver_sql("DROP TABLE IF EXISTS product_words_new")
         conn.exec_driver_sql("CREATE TABLE products_new LIKE products")
         conn.exec_driver_sql("CREATE TABLE product_words_new LIKE product_words")
-    with engine.begin() as conn:
-        for start in range(0, len(product_rows), BATCH):
-            conn.execute(text("INSERT INTO products_new (code, name, lower_code, lower_name) "
-                              "VALUES (:code, :name, :lc, :ln)"), product_rows[start:start + BATCH])
-        for start in range(0, len(word_rows), BATCH):
-            conn.execute(text("INSERT INTO product_words_new (code, word) VALUES (:code, :word)"),
-                         word_rows[start:start + BATCH])
+    for start in range(0, len(product_rows), BATCH):
+        with engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO products_new (code, name, lower_code, lower_name) VALUES (%s, %s, %s, %s)",
+                                 product_rows[start:start + BATCH])
+    for start in range(0, len(word_rows), BATCH):
+        with engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO product_words_new (code, word) VALUES (%s, %s)",
+                                 word_rows[start:start + BATCH])
     with engine.begin() as conn:
         conn.exec_driver_sql("RENAME TABLE products TO products_old, products_new TO products, "
                              "product_words TO product_words_old, product_words_new TO product_words")
@@ -128,22 +194,50 @@ def _write_products(codes: list, names: dict) -> list:
 
 
 def _write_weekly_sales(table: pd.DataFrame) -> None:
-    rows = [
-        {"code": s, "week": w.to_pydatetime(), "demand": float(d), "price": float(p)}
-        for s, w, d, p in zip(table["StockCode"], table["Week"], table["Demand"], table["UnitPrice"])
-    ]
     engine = db.get_engine()
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE IF EXISTS weekly_sales_new")
         conn.exec_driver_sql("CREATE TABLE weekly_sales_new LIKE weekly_sales")
-    sql = text("INSERT INTO weekly_sales_new (stock_code, week, demand, unit_price) "
-               "VALUES (:code, :week, :demand, :price)")
-    for start in range(0, len(rows), BATCH):
+    sql = "INSERT INTO weekly_sales_new (stock_code, week, demand, unit_price) VALUES (%s, %s, %s, %s)"
+    for start in range(0, len(table), BATCH):
+        part = table.iloc[start:start + BATCH]
+        records = [(s, w.to_pydatetime(), float(d), float(p))
+                   for s, w, d, p in zip(part["StockCode"], part["Week"], part["Demand"], part["UnitPrice"])]
         with engine.begin() as conn:
-            conn.execute(sql, rows[start:start + BATCH])
+            conn.exec_driver_sql(sql, records)
     with engine.begin() as conn:
         conn.exec_driver_sql("RENAME TABLE weekly_sales TO weekly_sales_old, weekly_sales_new TO weekly_sales")
         conn.exec_driver_sql("DROP TABLE weekly_sales_old")
+
+
+# ---------- training ----------
+
+def make_training_rows(table: pd.DataFrame) -> pd.DataFrame:
+    """Same features as scripts/retrain.py, built with arrays (one block per product)."""
+    parts = []
+    for code, group in table.groupby("StockCode", sort=False):
+        demand = group["Demand"].to_numpy(dtype=float)
+        price = group["UnitPrice"].to_numpy(dtype=float)
+        n = len(demand)
+        if n <= MIN_HISTORY_WEEKS:
+            continue
+        k = MIN_HISTORY_WEEKS
+        windows = np.lib.stride_tricks.sliding_window_view(demand, k)[: n - k]  # the 8 weeks before each target
+        last4 = windows[:, -4:]
+        weeks = pd.DatetimeIndex(group["Week"].to_numpy())[k:]
+        parts.append(pd.DataFrame({
+            "StockCode": code,
+            "Week": weeks,
+            "lag_1": windows[:, -1], "lag_2": windows[:, -2], "lag_3": windows[:, -3], "lag_4": windows[:, -4],
+            "rolling_mean_4": last4.mean(axis=1),
+            "rolling_std_4": last4.std(axis=1, ddof=1),
+            "rolling_mean_8": windows.mean(axis=1),
+            "month": weeks.month.to_numpy(),
+            "week_of_year": weeks.isocalendar().week.to_numpy(),
+            "UnitPrice": price[k - 1: n - 1],
+            "Demand": demand[k:],
+        }))
+    return pd.concat(parts, ignore_index=True)
 
 
 def _model_to_dict(model) -> dict:
@@ -164,17 +258,14 @@ def _model_to_dict(model) -> dict:
 def _rebuild_and_train(progress) -> dict:
     engine = db.get_engine()
     _ensure_original(progress)
-    progress("Loading all sales data...")
-    raw = pd.read_sql(text("SELECT stock_code, description, quantity, unit_price, week FROM transactions"), engine)
+    progress("Adding up weekly sales in the database...")
+    raw = _weekly_input_from_db(engine)
     if raw.empty:
         raise ValueError("There is no sales data in the database. Upload a file first.")
-    raw = raw.rename(columns={"stock_code": "StockCode", "description": "Description", "quantity": "Quantity",
-                              "unit_price": "UnitPrice", "week": "Week"})
-    raw["Week"] = pd.to_datetime(raw["Week"])
-
     table = build_weekly_table(raw)
-    names = build_names(raw)
+    names = _names_from_db(engine)
     codes = sorted(table["StockCode"].unique())
+    del raw
 
     progress(f"Saving {len(codes):,} products...")
     new_products = _write_products(codes, names)
@@ -211,28 +302,33 @@ def _rebuild_and_train(progress) -> dict:
         conn.execute(text("REPLACE INTO model (id, features, baseline, trees) VALUES (1, :f, :b, :t)"),
                      {"f": json.dumps(model_doc["features"]), "b": model_doc["baseline"],
                       "t": json.dumps(model_doc["trees"])})
-        conn.execute(text("REPLACE INTO metrics (id, data) VALUES (1, :d)"),
-                     {"d": json.dumps(finite(metrics))})
+        conn.execute(text("REPLACE INTO metrics (id, data) VALUES (1, :d)"), {"d": json.dumps(finite(metrics))})
     store.clear_model_cache()
     return {"metrics": metrics, "total_products": len(codes), "new_products": len(new_products)}
 
 
 def run_upload(path: str, file_name: str, progress) -> dict:
-    progress("Reading the uploaded file...")
-    new_rows = clean(read_file(path))
-    if new_rows.empty:
-        raise ValueError("No valid product rows were found. Check the StockCode, InvoiceDate, Quantity and UnitPrice columns.")
     db.apply_schema()
+    progress("Reading the uploaded file...")
     _ensure_original(progress)
-    progress(f"Adding {len(new_rows):,} rows from the file...")
-    added = _store_transactions(new_rows)
-    progress(f"{added:,} new rows added, {len(new_rows) - added:,} duplicate rows skipped.")
+
+    rows_in_file = 0
+    rows_added = 0
+    for number, chunk in enumerate(read_chunks(path), 1):
+        cleaned = clean(chunk)
+        rows_in_file += len(cleaned)
+        rows_added += _store_transactions(cleaned)
+        progress(f"Adding rows from the file... part {number}, {rows_in_file:,} valid rows read")
+    if rows_in_file == 0:
+        raise ValueError("No valid product rows were found. Check the StockCode, InvoiceDate, Quantity and UnitPrice columns.")
+    progress(f"{rows_added:,} new rows added, {rows_in_file - rows_added:,} duplicate rows skipped.")
+
     trained = _rebuild_and_train(progress)
     result = {
         "kind": "upload",
-        "rows_in_file": int(len(new_rows)),
-        "rows_added": int(added),
-        "duplicates_skipped": int(len(new_rows) - added),
+        "rows_in_file": int(rows_in_file),
+        "rows_added": int(rows_added),
+        "duplicates_skipped": int(rows_in_file - rows_added),
         "new_products": int(trained["new_products"]),
         "total_products": int(trained["total_products"]),
         "mae_model": trained["metrics"]["mae_model"],
