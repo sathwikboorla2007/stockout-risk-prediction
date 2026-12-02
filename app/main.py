@@ -318,6 +318,9 @@ def upload_status():
 def delete_product(product: str):
     if jobs.is_running():
         return JSONResponse(status_code=409, content={"error": "An update is already running. Wait for it to finish, then try again."})
+    from . import training
+    if not training.original_loaded():
+        return JSONResponse(status_code=409, content={"error": training.NOT_LOADED_MESSAGE})
     resolved = store.resolve_product_db(product)
     if resolved["status"] == "not_found":
         return JSONResponse(status_code=404, content={"error": f'No product matches "{product}".'})
