@@ -754,21 +754,42 @@ function finishDelete(job) {
   }
 }
 
+const CHUNK_BYTES = 2 * 1024 * 1024; // each piece is sent separately, so no request is large
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+async function postJson(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `The server returned an error (HTTP ${res.status}).`);
+  return data;
+}
+
 uploadBtn.addEventListener('click', async () => {
   const file = uploadFile.files[0];
   if (!file) return showStatus(uploadStatus, 'Please choose an .xlsx or .csv file first.', 'error');
 
   uploadBtn.disabled = true;
-  showStatus(uploadStatus, 'Uploading the file...');
   try {
-    const data_base64 = await readFileAsBase64(file);
-    const res = await fetch('/upload', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_name: file.name, data_base64 }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || 'Upload failed.');
+    const { upload_id } = await postJson('/upload/start', { file_name: file.name });
+    const total = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
+    for (let index = 0; index < total; index++) {
+      const piece = new Uint8Array(await file.slice(index * CHUNK_BYTES, (index + 1) * CHUNK_BYTES).arrayBuffer());
+      showStatus(uploadStatus, `Uploading the file... ${Math.round(((index + 1) / total) * 100)}%`);
+      await postJson('/upload/chunk', { upload_id, index, data_base64: bytesToBase64(piece) });
+    }
+    await postJson('/upload/finish', { upload_id });
     showStatus(uploadStatus, 'File received. Adding the data and retraining the model. This can take several minutes...');
     waitForJob(uploadStatus, finishUpload);
   } catch (err) {
