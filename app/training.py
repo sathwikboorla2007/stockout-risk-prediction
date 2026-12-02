@@ -11,7 +11,7 @@ import json
 import math
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -21,7 +21,7 @@ from . import db, store
 from .config import ORIGINAL_XLSX, ROOT
 
 sys.path.insert(0, str(ROOT / "scripts"))
-from retrain import FEATURES, MIN_HISTORY_WEEKS, build_weekly_table, is_product, new_model  # noqa: E402
+from retrain import FEATURES, MIN_HISTORY_WEEKS, WINDOW_WEEKS, build_weekly_table, is_product, new_model  # noqa: E402
 
 COLUMNS = ["InvoiceNo", "StockCode", "Description", "Quantity", "InvoiceDate", "UnitPrice", "CustomerID", "Country"]
 CHUNK_ROWS = 20000
@@ -119,6 +119,18 @@ def _store_transactions(df: pd.DataFrame) -> int:
         with engine.begin() as conn:
             conn.exec_driver_sql(sql, records)
     return _count_transactions() - before
+
+
+def _keep_only_window(progress) -> None:
+    """Keep only the newest 2 years of sales. Older sales lines are deleted, and with them any
+    product that has no sales in that period."""
+    newest = db.run("SELECT MAX(week) AS newest FROM transactions")[0]["newest"]
+    if newest is None:
+        return
+    cutoff = newest - timedelta(weeks=WINDOW_WEEKS - 1)  # same window the model trains on
+    removed = db.execute("DELETE FROM transactions WHERE week < :cutoff", cutoff=cutoff)
+    if removed:
+        progress(f"Removed {removed:,} sales lines older than 2 years (before {cutoff:%Y-%m-%d}).")
 
 
 def _marker_set() -> bool:
@@ -337,6 +349,7 @@ def run_upload(path: str, file_name: str, progress) -> dict:
     if rows_in_file == 0:
         raise ValueError("No valid product rows were found. Check the StockCode, InvoiceDate, Quantity and UnitPrice columns.")
     progress(f"{rows_added:,} new rows added, {rows_in_file - rows_added:,} duplicate rows skipped.")
+    _keep_only_window(progress)
 
     trained = _rebuild_and_train(progress)
     result = {
