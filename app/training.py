@@ -357,6 +357,13 @@ def run_upload(path: str, file_name: str, progress) -> dict:
     return result
 
 
+def run_rebuild(progress) -> dict:
+    progress("Rebuilding the products, sales and model...")
+    trained = _rebuild_and_train(progress)
+    return {"kind": "cleanup", "total_products": trained["total_products"],
+            "mae_model": trained["metrics"]["mae_model"]}
+
+
 def run_retrain_after_delete(code: str, name, progress) -> dict:
     progress("Retraining the model without this product...")
     trained = _rebuild_and_train(progress)
