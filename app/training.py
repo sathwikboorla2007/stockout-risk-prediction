@@ -87,7 +87,7 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def row_ids(df: pd.DataFrame) -> list:
-    text_rows = df[COLUMNS].astype(str).agg("|".join, axis=1)
+    text_rows = ["|".join(str(v) for v in row) for row in df[COLUMNS].itertuples(index=False, name=None)]
     return [hashlib.sha1(t.encode("utf-8")).hexdigest() for t in text_rows]
 
 
