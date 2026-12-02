@@ -78,3 +78,19 @@ CREATE TABLE IF NOT EXISTS app_state (
   k  VARCHAR(50)  NOT NULL PRIMARY KEY,
   v  VARCHAR(255) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS sales_lines (
+  invoice_no   VARCHAR(20)  NOT NULL,
+  stock_code   VARCHAR(20)  NOT NULL,
+  invoice_date DATETIME     NOT NULL,
+  description  VARCHAR(512) NOT NULL DEFAULT '',
+  quantity     DOUBLE       NOT NULL,
+  unit_price   DOUBLE       NOT NULL,
+  customer_id  VARCHAR(20)  NULL,
+  country      VARCHAR(100) NULL,
+  week         DATETIME     NOT NULL,
+  PRIMARY KEY (invoice_no, stock_code, invoice_date),
+  INDEX idx_sales_stock (stock_code),
+  INDEX idx_sales_week (week)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
