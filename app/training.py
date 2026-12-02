@@ -27,6 +27,9 @@ COLUMNS = ["InvoiceNo", "StockCode", "Description", "Quantity", "InvoiceDate", "
 CHUNK_ROWS = 20000
 BATCH = 2000
 LOADED_MARKER = "original_loaded"
+FULL_DATA_MIN_ROWS = 100000  # an upload this large is treated as the full Online Retail data
+NOT_LOADED_MESSAGE = ("The full Online Retail data is not in the database yet. Upload the full "
+                      "Online Retail.xlsx file first. Until then, changes are paused so no data is lost.")
 
 
 def finite(values: dict) -> dict:
@@ -121,6 +124,10 @@ def _store_transactions(df: pd.DataFrame) -> int:
 def _marker_set() -> bool:
     rows = db.run("SELECT v FROM app_state WHERE k = :k", k=LOADED_MARKER)
     return bool(rows)
+
+
+def original_loaded() -> bool:
+    return _marker_set()
 
 
 def _set_marker() -> None:
@@ -258,6 +265,8 @@ def _model_to_dict(model) -> dict:
 def _rebuild_and_train(progress) -> dict:
     engine = db.get_engine()
     _ensure_original(progress)
+    if not _marker_set():
+        raise ValueError(NOT_LOADED_MESSAGE)
     progress("Adding up weekly sales in the database...")
     raw = _weekly_input_from_db(engine)
     if raw.empty:
@@ -323,6 +332,8 @@ def run_upload(path: str, file_name: str, progress) -> dict:
         rows_in_file += len(cleaned)
         rows_added += _store_transactions(cleaned)
         progress(f"Adding rows from the file... part {number}, {rows_in_file:,} valid rows read")
+    if rows_in_file >= FULL_DATA_MIN_ROWS:
+        _set_marker()
     if rows_in_file == 0:
         raise ValueError("No valid product rows were found. Check the StockCode, InvoiceDate, Quantity and UnitPrice columns.")
     progress(f"{rows_added:,} new rows added, {rows_in_file - rows_added:,} duplicate rows skipped.")
