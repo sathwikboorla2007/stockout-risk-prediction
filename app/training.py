@@ -263,6 +263,10 @@ def _rebuild_and_train(progress) -> dict:
     if raw.empty:
         raise ValueError("There is no sales data in the database. Upload a file first.")
     table = build_weekly_table(raw)
+    # Products whose sales are all older than the training window have no price in it.
+    # Use their average price from the full history instead (0 if there is none).
+    average_price = raw.groupby("StockCode")["UnitPrice"].mean()
+    table["UnitPrice"] = table["UnitPrice"].fillna(table["StockCode"].map(average_price)).fillna(0.0)
     names = _names_from_db(engine)
     codes = sorted(table["StockCode"].unique())
     del raw
