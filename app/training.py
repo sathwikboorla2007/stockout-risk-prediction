@@ -1,15 +1,14 @@
 """Adds sales data to MySQL and retrains the model, using little memory.
 
-Memory plan (for small hosts such as Render's 512 MB free plan):
-- The file is read in chunks, never all at once.
-- Sales are added up per product per week inside MySQL, so the individual lines are not loaded into Python.
-- Training rows are built with numpy arrays instead of one Python object per row.
-- Database writes are sent in small batches.
+Each sales line is identified by invoice number, product code and exact invoice date.
+- A line with a new key is added.
+- A line with a known key and a changed value (quantity, price, description, customer, country) updates the stored line.
+- An identical line is skipped.
+After each upload only the newest 2 years of sales are kept.
 """
-import hashlib
+import hashlib  # noqa: F401  (kept for compatibility)
 import json
 import math
-import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -24,12 +23,18 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from retrain import FEATURES, MIN_HISTORY_WEEKS, WINDOW_WEEKS, build_weekly_table, is_product, new_model  # noqa: E402
 
 COLUMNS = ["InvoiceNo", "StockCode", "Description", "Quantity", "InvoiceDate", "UnitPrice", "CustomerID", "Country"]
+KEY_COLUMNS = ["InvoiceNo", "StockCode", "InvoiceDate"]
 CHUNK_ROWS = 20000
-BATCH = 2000
-LOADED_MARKER = "original_loaded"
+BATCH = 1000
+LOADED_MARKER = "sales_lines_loaded"
 FULL_DATA_MIN_ROWS = 100000  # an upload this large is treated as the full Online Retail data
 NOT_LOADED_MESSAGE = ("The full Online Retail data is not in the database yet. Upload the full "
                       "Online Retail.xlsx file first. Until then, changes are paused so no data is lost.")
+
+INSERT_SQL = ("INSERT INTO sales_lines (invoice_no, stock_code, invoice_date, description, quantity, unit_price, "
+              "customer_id, country, week) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)")
+UPDATE_SQL = ("UPDATE sales_lines SET description = %s, quantity = %s, unit_price = %s, customer_id = %s, "
+              "country = %s, week = %s WHERE invoice_no = %s AND stock_code = %s AND invoice_date = %s")
 
 
 def finite(values: dict) -> dict:
@@ -48,7 +53,7 @@ def _check_columns(df: pd.DataFrame) -> pd.DataFrame:
 def read_chunks(path):
     """Yields DataFrames of CHUNK_ROWS rows each, with the Online Retail columns."""
     if str(path).lower().endswith(".csv"):
-        for chunk in pd.read_csv(path, dtype={"InvoiceNo": str, "StockCode": str},
+        for chunk in pd.read_csv(path, dtype={"InvoiceNo": str, "StockCode": str, "CustomerID": str},
                                  chunksize=CHUNK_ROWS, encoding_errors="replace"):
             yield _check_columns(chunk)
         return
@@ -74,72 +79,91 @@ def read_chunks(path):
         workbook.close()
 
 
+def _customer(value):
+    if value is None or pd.isna(value):
+        return None
+    text_value = str(value).strip()
+    try:
+        number = float(text_value)
+        if number.is_integer():
+            return str(int(number))
+    except ValueError:
+        pass
+    return text_value or None
+
+
 def clean(df: pd.DataFrame) -> pd.DataFrame:
     """Same rules as scripts/retrain.py: valid rows, product codes only, weeks starting on Monday."""
     df = df.copy()
-    df["InvoiceNo"] = df["InvoiceNo"].astype(str)
+    df["InvoiceNo"] = df["InvoiceNo"].astype(str).str.strip()
     df["InvoiceDate"] = pd.to_datetime(df["InvoiceDate"], errors="coerce")
     df["Quantity"] = pd.to_numeric(df["Quantity"], errors="coerce")
     df["UnitPrice"] = pd.to_numeric(df["UnitPrice"], errors="coerce")
-    df = df.dropna(subset=["InvoiceDate", "StockCode", "Quantity", "UnitPrice"])
+    df = df.dropna(subset=["InvoiceNo", "InvoiceDate", "StockCode", "Quantity", "UnitPrice"])
     df["StockCode"] = df["StockCode"].astype(str).str.strip().str.upper()
     df = df[df["StockCode"].map(is_product)].copy()
     df["Description"] = df["Description"].fillna("").astype(str)
+    df["Country"] = df["Country"].fillna("").astype(str)
+    df["CustomerID"] = df["CustomerID"].map(_customer)
     df["Week"] = df["InvoiceDate"].dt.to_period("W-SUN").dt.start_time
     return df
 
 
-def row_ids(df: pd.DataFrame) -> list:
-    text_rows = ["|".join(str(v) for v in row) for row in df[COLUMNS].itertuples(index=False, name=None)]
-    return [hashlib.sha1(t.encode("utf-8")).hexdigest() for t in text_rows]
+# ---------- sales lines table ----------
+
+def _existing_lines(engine, keys: list) -> dict:
+    """Stored lines for these keys: {(invoice, product, date): (description, quantity, price, customer, country, week)}"""
+    found = {}
+    for start in range(0, len(keys), 500):
+        chunk = keys[start:start + 500]
+        placeholders = ",".join(["(%s, %s, %s)"] * len(chunk))
+        params = [value for key in chunk for value in key]
+        with engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT invoice_no, stock_code, invoice_date, description, quantity, unit_price, customer_id, country, week "
+                f"FROM sales_lines WHERE (invoice_no, stock_code, invoice_date) IN ({placeholders})", params).fetchall()
+        for r in rows:
+            found[(r[0], r[1], r[2])] = (r[3], float(r[4]), float(r[5]), r[6], r[7], r[8])
+    return found
 
 
-# ---------- transactions table ----------
-
-def _count_transactions() -> int:
-    return db.run("SELECT COUNT(*) AS n FROM transactions")[0]["n"]
-
-
-def _store_transactions(df: pd.DataFrame) -> int:
-    """Insert rows that are new (identical rows are skipped). Returns how many were added."""
+def _store_lines(df: pd.DataFrame):
+    """Adds new lines and updates changed ones. Returns (added, updated)."""
     if df.empty:
-        return 0
-    before = _count_transactions()
-    ids = row_ids(df)
+        return 0, 0
+    df = df.drop_duplicates(subset=KEY_COLUMNS, keep="last")  # same invoice, product and date: last line wins
     engine = db.get_engine()
-    sql = ("INSERT IGNORE INTO transactions (id, stock_code, description, quantity, unit_price, week) "
-           "VALUES (%s, %s, %s, %s, %s, %s)")
+    added = updated = 0
     for start in range(0, len(df), BATCH):
         part = df.iloc[start:start + BATCH]
-        records = [
-            (i, s, d, float(q), float(p), w.to_pydatetime())
-            for i, s, d, q, p, w in zip(ids[start:start + BATCH], part["StockCode"], part["Description"],
-                                        part["Quantity"], part["UnitPrice"], part["Week"])
-        ]
+        records = {}
+        for row in part.itertuples(index=False):
+            key = (row.InvoiceNo, row.StockCode, row.InvoiceDate.to_pydatetime())
+            records[key] = (row.Description, float(row.Quantity), float(row.UnitPrice),
+                            row.CustomerID, row.Country or None, row.Week.to_pydatetime())
+        existing = _existing_lines(engine, list(records))
+        inserts, updates = [], []
+        for key, values in records.items():
+            if key not in existing:
+                inserts.append((*key, *values))
+            elif existing[key] != values:
+                updates.append((*values, *key))
         with engine.begin() as conn:
-            conn.exec_driver_sql(sql, records)
-    return _count_transactions() - before
-
-
-def _keep_only_window(progress) -> None:
-    """Keep only the newest 2 years of sales. Older sales lines are deleted, and with them any
-    product that has no sales in that period."""
-    newest = db.run("SELECT MAX(week) AS newest FROM transactions")[0]["newest"]
-    if newest is None:
-        return
-    cutoff = newest - timedelta(weeks=WINDOW_WEEKS - 1)  # same window the model trains on
-    removed = db.execute("DELETE FROM transactions WHERE week < :cutoff", cutoff=cutoff)
-    if removed:
-        progress(f"Removed {removed:,} sales lines older than 2 years (before {cutoff:%Y-%m-%d}).")
-
-
-def _marker_set() -> bool:
-    rows = db.run("SELECT v FROM app_state WHERE k = :k", k=LOADED_MARKER)
-    return bool(rows)
+            if inserts:
+                conn.exec_driver_sql(INSERT_SQL, inserts)
+            if updates:
+                conn.exec_driver_sql(UPDATE_SQL, updates)
+        added += len(inserts)
+        updated += len(updates)
+    return added, updated
 
 
 def original_loaded() -> bool:
     return _marker_set()
+
+
+def _marker_set() -> bool:
+    return bool(db.run("SELECT v FROM app_state WHERE k = :k", k=LOADED_MARKER))
 
 
 def _set_marker() -> None:
@@ -147,34 +171,44 @@ def _set_marker() -> None:
 
 
 def _ensure_original(progress) -> None:
-    """Load the original Online Retail file once. Safe to repeat: rows already stored are skipped."""
+    """Load the original Online Retail file once. Safe to repeat: existing lines are only updated if they changed."""
     if _marker_set() or not ORIGINAL_XLSX.exists():
         return
     progress("First update: loading the original Online Retail data (this takes a while)...")
     added = 0
     for number, chunk in enumerate(read_chunks(ORIGINAL_XLSX), 1):
-        added += _store_transactions(clean(chunk))
+        new, _ = _store_lines(clean(chunk))
+        added += new
         progress(f"Loading the original data... part {number}")
     progress(f"Original data loaded: {added:,} new rows.")
     _set_marker()
 
 
+def _keep_only_window(progress) -> None:
+    """Keep only the newest 2 years of sales. Older lines are deleted, with any product that has no sales left."""
+    newest = db.run("SELECT MAX(week) AS newest FROM sales_lines")[0]["newest"]
+    if newest is None:
+        return
+    cutoff = newest - timedelta(weeks=WINDOW_WEEKS - 1)
+    removed = db.execute("DELETE FROM sales_lines WHERE week < :cutoff", cutoff=cutoff)
+    if removed:
+        progress(f"Removed {removed:,} sales lines older than 2 years (before {cutoff:%Y-%m-%d}).")
+
+
 # ---------- weekly sales, names and products ----------
 
 def _weekly_input_from_db(engine) -> pd.DataFrame:
-    """Adds up each product's sales per week inside MySQL. One row per product per week."""
     raw = pd.read_sql(text(
         "SELECT stock_code AS StockCode, week AS Week, SUM(quantity) AS Quantity, AVG(unit_price) AS UnitPrice "
-        "FROM transactions WHERE quantity > 0 AND unit_price > 0 GROUP BY stock_code, week"), engine)
+        "FROM sales_lines WHERE quantity > 0 AND unit_price > 0 GROUP BY stock_code, week"), engine)
     raw["Week"] = pd.to_datetime(raw["Week"])
     return raw
 
 
 def _names_from_db(engine) -> dict:
-    """Most common product name per code. Only all-capital descriptions count as names."""
     rows = pd.read_sql(text(
         "SELECT stock_code AS StockCode, description AS Description, COUNT(*) AS n "
-        "FROM transactions GROUP BY stock_code, description"), engine)
+        "FROM sales_lines GROUP BY stock_code, description"), engine)
     rows["Description"] = rows["Description"].fillna("").str.strip()
     rows = rows[(rows["Description"] != "") & (rows["Description"] == rows["Description"].str.upper())]
     best = rows.sort_values(["StockCode", "n"], ascending=[True, False]).drop_duplicates("StockCode")
@@ -182,6 +216,7 @@ def _names_from_db(engine) -> dict:
 
 
 def _write_products(codes: list, names: dict) -> list:
+    import re
     existing = {r["code"] for r in db.run("SELECT code FROM products")}
     product_rows, word_rows = [], []
     for code in codes:
@@ -238,10 +273,10 @@ def make_training_rows(table: pd.DataFrame) -> pd.DataFrame:
         demand = group["Demand"].to_numpy(dtype=float)
         price = group["UnitPrice"].to_numpy(dtype=float)
         n = len(demand)
-        if n <= MIN_HISTORY_WEEKS:
-            continue
         k = MIN_HISTORY_WEEKS
-        windows = np.lib.stride_tricks.sliding_window_view(demand, k)[: n - k]  # the 8 weeks before each target
+        if n <= k:
+            continue
+        windows = np.lib.stride_tricks.sliding_window_view(demand, k)[: n - k]
         last4 = windows[:, -4:]
         weeks = pd.DatetimeIndex(group["Week"].to_numpy())[k:]
         parts.append(pd.DataFrame({
@@ -285,7 +320,6 @@ def _rebuild_and_train(progress) -> dict:
         raise ValueError("There is no sales data in the database. Upload a file first.")
     table = build_weekly_table(raw)
     # Products whose sales are all older than the training window have no price in it.
-    # Use their average price from the full history instead (0 if there is none).
     average_price = raw.groupby("StockCode")["UnitPrice"].mean()
     table["UnitPrice"] = table["UnitPrice"].fillna(table["StockCode"].map(average_price)).fillna(0.0)
     names = _names_from_db(engine)
@@ -337,26 +371,29 @@ def run_upload(path: str, file_name: str, progress) -> dict:
     progress("Reading the uploaded file...")
     _ensure_original(progress)
 
-    rows_in_file = 0
-    rows_added = 0
+    rows_in_file = added_total = updated_total = 0
     for number, chunk in enumerate(read_chunks(path), 1):
         cleaned = clean(chunk)
         rows_in_file += len(cleaned)
-        rows_added += _store_transactions(cleaned)
-        progress(f"Adding rows from the file... part {number}, {rows_in_file:,} valid rows read")
-    if rows_in_file >= FULL_DATA_MIN_ROWS:
-        _set_marker()
+        added, updated = _store_lines(cleaned)
+        added_total += added
+        updated_total += updated
+        progress(f"Adding and updating rows... part {number}, {rows_in_file:,} valid rows read")
     if rows_in_file == 0:
         raise ValueError("No valid product rows were found. Check the StockCode, InvoiceDate, Quantity and UnitPrice columns.")
-    progress(f"{rows_added:,} new rows added, {rows_in_file - rows_added:,} duplicate rows skipped.")
+    if rows_in_file >= FULL_DATA_MIN_ROWS:
+        _set_marker()
+    progress(f"{added_total:,} new rows added, {updated_total:,} rows updated, "
+             f"{rows_in_file - added_total - updated_total:,} unchanged rows skipped.")
     _keep_only_window(progress)
 
     trained = _rebuild_and_train(progress)
     result = {
         "kind": "upload",
         "rows_in_file": int(rows_in_file),
-        "rows_added": int(rows_added),
-        "duplicates_skipped": int(rows_in_file - rows_added),
+        "rows_added": int(added_total),
+        "rows_updated": int(updated_total),
+        "duplicates_skipped": int(rows_in_file - added_total - updated_total),
         "new_products": int(trained["new_products"]),
         "total_products": int(trained["total_products"]),
         "mae_model": trained["metrics"]["mae_model"],
