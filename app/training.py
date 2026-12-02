@@ -121,7 +121,7 @@ def _existing_lines(engine, keys: list) -> dict:
         with engine.connect() as conn:
             rows = conn.exec_driver_sql(
                 "SELECT invoice_no, stock_code, invoice_date, description, quantity, unit_price, customer_id, country, week "
-                f"FROM sales_lines WHERE (invoice_no, stock_code, invoice_date) IN ({placeholders})", params).fetchall()
+                f"FROM sales_lines WHERE (invoice_no, stock_code, invoice_date) IN ({placeholders})", tuple(params)).fetchall()
         for r in rows:
             found[(r[0], r[1], r[2])] = (r[3], float(r[4]), float(r[5]), r[6], r[7], r[8])
     return found
