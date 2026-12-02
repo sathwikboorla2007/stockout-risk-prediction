@@ -734,7 +734,7 @@ function finishUpload(job) {
     const r = job.result;
     showStatus(uploadStatus,
       `Done. ${r.rows_added.toLocaleString()} new rows added, ${r.duplicates_skipped.toLocaleString()} duplicate rows skipped, ` +
-      `${r.new_products.toLocaleString()} new products. The model was retrained (typical error ${r.mae_model} units).`,
+      `${(r.rows_updated || 0).toLocaleString()} rows updated, ${r.new_products.toLocaleString()} new products. The model was retrained (typical error ${r.mae_model} units).`,
       'success');
     uploadFile.value = '';
     loadDashboard();
