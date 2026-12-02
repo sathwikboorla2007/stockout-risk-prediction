@@ -394,5 +394,24 @@ def delete_product(product: str):
     return {"deleted_code": code, "deleted_name": name, "sales_rows_removed": removed, "status": "retraining"}
 
 
+@app.post("/admin/remove-data-after")
+def remove_data_after(date: str):
+    """Deletes every sales line dated after `date` (YYYY-MM-DD), then retrains the model.
+    Use it to remove test rows that were added with later dates. Do not use it on real later data."""
+    import re
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date or ""):
+        return JSONResponse(status_code=400, content={"error": "Use the date format YYYY-MM-DD, for example 2011-12-31."})
+    if jobs.is_running():
+        return JSONResponse(status_code=409, content={"error": "An update is already running. Wait for it to finish, then try again."})
+    from . import training
+    if not training.original_loaded():
+        return JSONResponse(status_code=409, content={"error": training.NOT_LOADED_MESSAGE})
+    removed = db.execute("DELETE FROM transactions WHERE week > :d", d=date + " 23:59:59")
+    forecasts.reset()
+    store.clear_model_cache()
+    jobs.start("cleanup", date, training.run_rebuild)
+    return {"sales_lines_removed": removed, "status": "rebuilding", "keep_data_up_to": date}
+
+
 # The web page (dashboard). Must be last so the API routes above are matched first.
 app.mount("/", StaticFiles(directory=str(PUBLIC_DIR), html=True), name="public")
