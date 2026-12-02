@@ -406,7 +406,7 @@ def remove_data_after(date: str):
     from . import training
     if not training.original_loaded():
         return JSONResponse(status_code=409, content={"error": training.NOT_LOADED_MESSAGE})
-    removed = db.execute("DELETE FROM transactions WHERE week > :d", d=date + " 23:59:59")
+    removed = db.execute("DELETE FROM sales_lines WHERE week > :d", d=date + " 23:59:59")
     forecasts.reset()
     store.clear_model_cache()
     jobs.start("cleanup", date, training.run_rebuild)
