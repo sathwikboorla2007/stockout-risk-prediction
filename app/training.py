@@ -139,8 +139,9 @@ def _store_lines(df: pd.DataFrame):
         records = {}
         for row in part.itertuples(index=False):
             key = (row.InvoiceNo, row.StockCode, row.InvoiceDate.to_pydatetime())
+            customer = None if (row.CustomerID is None or pd.isna(row.CustomerID)) else row.CustomerID
             records[key] = (row.Description, float(row.Quantity), float(row.UnitPrice),
-                            row.CustomerID, row.Country or None, row.Week.to_pydatetime())
+                            customer, row.Country or None, row.Week.to_pydatetime())
         existing = _existing_lines(engine, list(records))
         inserts, updates = [], []
         for key, values in records.items():
