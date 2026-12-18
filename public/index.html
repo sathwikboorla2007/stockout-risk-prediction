@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Stockout Risk Dashboard</title>
+  <link rel="stylesheet" href="/css/index.css">
+  <link rel="stylesheet" href="/css/analytics.css">
+</head>
+<body>
+
+  <dialog id="welcome" aria-labelledby="welcomeTitle" aria-describedby="accessNote">
+    <form method="dialog">
+      <h1 class="brand" id="welcomeTitle">Stockout Risk <span>Forecast</span></h1>
+      <p>Try the dashboard without an account or payment.</p>
+      <button class="primary" type="submit">Log in as demo user</button>
+      <p class="access" id="accessNote">Full website access is available after payment.</p>
+    </form>
+  </dialog>
+  <header class="topbar">
+    <div class="brand">Stockout Risk <span>Forecast</span></div>
+    <nav class="nav">
+      <button class="nav-btn active" data-view="dashboard" type="button">Dashboard</button>
+      <button class="nav-btn" data-view="search" type="button">Product search</button>
+      <button class="nav-btn" data-view="analytics" type="button">Model analytics</button>
+      <button class="nav-btn" data-view="training" type="button">Dataset &amp; training</button>
+      <button class="nav-btn" data-view="upload" type="button">Add data</button>
+    </nav>
+    <button id="theme" class="chip-action" type="button">Dark mode</button>
+  </header>
+
+  <main class="page">
+    <div id="coverage" role="status">Loading weekly sales…</div>
+
+    <!-- ============ DASHBOARD ============ -->
+    <section id="view-dashboard" class="view">
+
+      <div class="cards">
+        <div class="card-stat risk-high-card">
+          <span class="label">High risk</span>
+          <strong id="cardHigh">–</strong>
+          <span class="sub" id="cardHighSub">Enter stock to see risk</span>
+        </div>
+        <div class="card-stat risk-medium-card">
+          <span class="label">Medium risk</span>
+          <strong id="cardMedium">–</strong>
+          <span class="sub" id="cardMediumSub">Enter stock to see risk</span>
+        </div>
+        <div class="card-stat">
+          <span class="label">Forecast, all products</span>
+          <strong id="cardForecast">–</strong>
+          <span class="sub" id="cardForecastSub">units next week</span>
+        </div>
+        <div class="card-stat">
+          <span class="label">Typical error</span>
+          <strong id="cardMae">–</strong>
+          <span class="sub" id="cardMaeSub">units per product</span>
+        </div>
+      </div>
+
+      <div class="insight-grid">
+        <section class="insight"><h2>Stockout risk</h2><div id="distribution"></div></section>
+        <section class="insight"><h2>Weekly demand</h2><div id="trend"></div></section>
+      </div>
+      <div class="section-title"><h2>Inventory</h2>
+        <button class="chip-action" id="downloadRisk" disabled>Export high risk to Excel</button>
+      </div>
+      <p id="stockMessage" class="note" role="status">Select a stock quantity to edit it in this browser.</p>
+      <div class="toolbar">
+        <div class="filters" role="group" aria-label="Filter products">
+          <button class="chip active" data-filter="all" type="button">All</button>
+          <button class="chip" data-filter="high" type="button">High</button>
+          <button class="chip" data-filter="medium" type="button">Medium</button>
+          <button class="chip" data-filter="low" type="button">Low</button>
+          <button class="chip" data-filter="nostock" type="button">No stock data</button>
+        </div>
+        <input id="tableSearch" class="table-search" type="search" placeholder="Filter by product name or code">
+      </div>
+
+      <p class="note" id="resultCount" role="status"></p>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Product</th>
+              <th class="num">Forecast next week</th>
+              <th class="num">Stock</th>
+              <th class="num">Shortage</th>
+              <th>Risk</th>
+              <th class="num">Suggested order</th>
+            </tr>
+          </thead>
+          <tbody id="tableBody">
+            <tr><td colspan="6" class="empty">Loading products…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Suggested order = forecast + typical error − stock.
+      </p>
+    </section>
+
+    <section id="view-analytics" class="view" hidden>
+      <h1>Model analytics</h1>
+      <div id="evaluation">Loading validation results...</div>
+    </section>
+    <section id="view-training" class="view" hidden>
+      <h1>Dataset &amp; training</h1>
+      <div id="dataset">Loading training details...</div>
+    </section>
+    <!-- ============ PRODUCT SEARCH ============ -->
+    <section id="view-search" class="view" hidden>
+
+      <div class="search-panel">
+        <div class="field">
+          <label for="product">Product name or code</label>
+          <div class="search-wrap">
+            <input id="product" type="text" placeholder="Type a name, e.g. wh" autocomplete="off">
+            <ul id="suggestions" class="suggestions" role="listbox" hidden></ul>
+          </div>
+        </div>
+        <div class="field small">
+          <label for="currentStock">Current stock</label>
+          <input id="currentStock" type="number" min="0" step="1" placeholder="Enter current stock">
+        </div>
+        <button id="predictBtn" class="primary" type="button">Predict</button>
+        <button id="deleteBtn" class="danger" type="button" title="Remove this product from the database">Delete product</button>
+      </div>
+      <div id="deleteStatus" class="upload-status" aria-live="polite"></div>
+
+      <section id="result" class="result">
+        <p class="message">Type a product name, pick it from the list, and the forecast will appear here.</p>
+      </section>
+    </section>
+
+    <!-- ============ ADD DATA ============ -->
+    <section id="view-upload" class="view" hidden>
+      <div class="upload-panel">
+        <h2>Add sales data</h2>
+        <p class="message">
+          Upload a file with the same columns as the Online Retail data:
+          InvoiceNo, StockCode, Description, Quantity, InvoiceDate, UnitPrice, CustomerID, Country.
+          New rows are added to the existing data, duplicate rows are skipped, and the model is retrained.
+          Use YYYY-MM-DD dates and continue from the next sales week. For a separate period, include at least 17 consecutive weeks.
+          Training uses up to five years (260 weeks).
+        </p>
+        <div class="upload-row">
+          <input id="uploadFile" type="file" accept=".xlsx,.csv">
+          <button id="uploadBtn" class="primary" type="button">Upload and retrain</button>
+        </div>
+        <div id="pipeline" class="pipe-wrap" hidden></div>
+        <div id="uploadStatus" class="upload-status" aria-live="polite"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <dialog class="insight" id="stockEditor" aria-labelledby="stockTitle">
+    <form id="stockForm">
+      <h2 id="stockTitle">Edit stock</h2>
+      <p id="stockProduct"></p>
+      <label class="field">Units on hand<input id="stockUnits" type="number" step="1" min="0" max="2147483647" required></label>
+      <p class="note">This change only applies in this browser. It updates risk and order suggestions.</p>
+      <div class="toolbar"><button class="chip-action" type="button" id="undoStock">Use original</button>
+        <button type="button" class="chip-action" id="cancelStock">Cancel</button><button class="primary">Save</button></div>
+    </form>
+  </dialog>
+  <script src="/js/analytics.js"></script>
+  <script src="/js/index.js"></script>
+</body>
+</html>

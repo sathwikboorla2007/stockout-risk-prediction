@@ -1,0 +1,91 @@
+{
+  "source": "Online Retail.xlsx",
+  "evaluation": {
+    "model": {
+      "mae": 25.539272535582498,
+      "rmse": 110.42368744318559,
+      "r2": 0.35706005717886546
+    },
+    "baseline": {
+      "mae": 26.861129414865577,
+      "rmse": 91.58454822823413,
+      "r2": 0.5577270982509124
+    },
+    "samples": 30352,
+    "fitSamples": 155554,
+    "weekly": [
+      {
+        "week": "2011-10-17",
+        "actual": 151412,
+        "predicted": 89037,
+        "baseline": 140859
+      },
+      {
+        "week": "2011-10-24",
+        "actual": 144705,
+        "predicted": 90940,
+        "baseline": 136906
+      },
+      {
+        "week": "2011-10-31",
+        "actual": 157061,
+        "predicted": 95082,
+        "baseline": 143419
+      },
+      {
+        "week": "2011-11-07",
+        "actual": 179208,
+        "predicted": 97153,
+        "baseline": 140899
+      },
+      {
+        "week": "2011-11-14",
+        "actual": 183785,
+        "predicted": 105184,
+        "baseline": 158450
+      },
+      {
+        "week": "2011-11-21",
+        "actual": 152978,
+        "predicted": 111074,
+        "baseline": 166552
+      },
+      {
+        "week": "2011-11-28",
+        "actual": 155479,
+        "predicted": 110329,
+        "baseline": 168598
+      },
+      {
+        "week": "2011-12-05",
+        "actual": 162688,
+        "predicted": 108571,
+        "baseline": 168212
+      }
+    ],
+    "splits": {
+      "lag_1": 406,
+      "lag_2": 206,
+      "lag_3": 151,
+      "lag_4": 97,
+      "rolling_mean_4": 361,
+      "rolling_std_4": 263,
+      "rolling_mean_8": 1170,
+      "month": 496,
+      "week_of_year": 701,
+      "UnitPrice": 649
+    }
+  },
+  "trained_at": "2026-12-17T16:20:28.004Z",
+  "sha256": "43465a06f2ccf7c8b5bd2892bc7defb52f97487934fe93b16ae4c3936424676d",
+  "cleaned_rows": 538959,
+  "trees": 150,
+  "mae_model": 25.54,
+  "mae_4week_average": 26.86,
+  "test_weeks": 8,
+  "data_from": "2010-11-29",
+  "data_to": "2011-12-05",
+  "products": 3794,
+  "products_named": 3794,
+  "trained_on": "2026-12-17"
+}
